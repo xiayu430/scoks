@@ -45,7 +45,7 @@ echo
 
 # ====== 下载 sk5 二进制 ======
 echo ">>> 正在下载 sk5 ..."
-wget -q -O /usr/local/bin/sk5 https://github.com/yanpeng997995/prxoy/raw/main/sk5
+wget -q -O /usr/local/bin/sk5 https://ghf.xn--eqrr82bzpe.top/https://github.com/yanpeng997995/prxoy/raw/main/sk5
 chmod +x /usr/local/bin/sk5
 
 # ====== 创建 systemd 服务 ======
