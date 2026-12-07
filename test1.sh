@@ -199,6 +199,6 @@ done < "$CONFIG_FILE"
 log "安装完成"
 printf '用户名: %s\n密码: %s\n起始端口: %s\n配置记录: %s\n' \
     "$SOCKS_USER" "$SOCKS_PASS" "$BASE_PORT" "$CONFIG_FILE"
-printf '\n代理列表（本机IP:端口:用户名:密码）：\n'
-awk '{printf "  %s:%s:%s:%s\n", $1, $2, $3, $4}' "$CONFIG_FILE"
+printf '\n代理列表（公网IP:端口:用户名:密码）：\n'
+awk '{printf "  %s:%s:%s:%s\n", $5, $2, $3, $4}' "$CONFIG_FILE"
 printf '\n提示：出口国家/地区取决于服务器位置，与端口数字无关。\n'
