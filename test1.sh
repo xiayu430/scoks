@@ -1,155 +1,158 @@
-#!/bin/bash
-# ============================================================
-# Socks5 全自动一键安装脚本 (非交互版)
-# 用户名/密码: q123 / q123
-# 端口: 随机生成
-# ============================================================
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-rm -f "$0"
+# 在国外服务器上运行：安装标准 3proxy，提供 SOCKS5 出口。
+# 用法：
+#   sudo SOCKS_USER=q123 SOCKS_PASS='q123' SOCKS_PORT=13888 ./install_foreign_proxy.sh
 
-# ---------- 固定配置 ----------
-SOCKS_USER="q123"
-SOCKS_PASS="q123"
-BASE_PORT=$((RANDOM % 40000 + 10000))   # 随机端口 10000-49999
-CONFIG_FILE="/etc/sk5/sk5_configs.txt"
-# ------------------------------
+SOCKS_USER="${SOCKS_USER:-q123}"
+SOCKS_PASS="${SOCKS_PASS:-q123}"
+SOCKS_PORT="${SOCKS_PORT:-13888}"
+SERVICE_NAME="foreign-socks5"
+CONFIG_FILE="/etc/3proxy/3proxy.cfg"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# 安装必要工具
-if ! command -v curl &>/dev/null; then
-    yum install -y curl >/dev/null 2>&1 || apt-get install -y curl >/dev/null 2>&1
+log() { printf '\n>>> %s\n' "$*"; }
+die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+
+[[ "$EUID" -eq 0 ]] || die "请使用 root 用户运行。"
+[[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] || die "SOCKS_PORT 必须是数字。"
+(( SOCKS_PORT >= 1024 && SOCKS_PORT <= 65535 )) || die "SOCKS_PORT 必须在 1024-65535 之间。"
+[[ -n "$SOCKS_USER" && -n "$SOCKS_PASS" ]] || die "用户名和密码不能为空。"
+[[ "$SOCKS_USER" != *:* && "$SOCKS_PASS" != *:* ]] || die "用户名和密码不能包含冒号。"
+
+[[ -r /etc/os-release ]] || die "无法识别操作系统。"
+# shellcheck disable=SC1091
+. /etc/os-release
+
+install_prerequisites() {
+    case "${ID:-}:${ID_LIKE:-}" in
+        *debian*|*ubuntu*)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y
+            apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            ;;
+        *rhel*|*centos*|*fedora*|*rocky*|*alma*)
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y ca-certificates curl gnupg2
+            else
+                yum install -y ca-certificates curl gnupg2
+            fi
+            ;;
+        *) die "暂不支持的系统：${ID:-unknown}" ;;
+    esac
+}
+
+install_3proxy() {
+    case "${ID:-}:${ID_LIKE:-}" in
+        *debian*|*ubuntu*)
+            install -d -m 0755 /usr/share/keyrings
+            curl -fsSL --connect-timeout 10 --max-time 60 \
+                https://3proxy.org/repo/3proxy-release-key.asc \
+                -o /usr/share/keyrings/3proxy.asc
+            cat > /etc/apt/sources.list.d/3proxy.sources <<'EOF'
+Types: deb
+URIs: https://3proxy.org/repo/deb
+Suites: current
+Components: main
+Signed-By: /usr/share/keyrings/3proxy.asc
+EOF
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y
+            apt-get install -y --no-install-recommends 3proxy
+            ;;
+        *rhel*|*centos*|*fedora*|*rocky*|*alma*)
+            cat > /etc/yum.repos.d/3proxy.repo <<'EOF'
+[3proxy]
+name=3proxy
+baseurl=https://3proxy.org/repo/rpm/current/el$releasever/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://3proxy.org/repo/3proxy-release-key.asc
+EOF
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y 3proxy
+            else
+                yum install -y 3proxy
+            fi
+            ;;
+        *) die "暂不支持的系统：${ID:-unknown}" ;;
+    esac
+}
+
+log "安装依赖和 3proxy"
+install_prerequisites
+install_3proxy
+
+BINARY_PATH="$(command -v 3proxy)" || die "未找到 3proxy 可执行文件。"
+[[ -x "$BINARY_PATH" ]] || die "3proxy 不可执行：$BINARY_PATH"
+
+if command -v ss >/dev/null 2>&1 && ss -H -ltn "sport = :${SOCKS_PORT}" | grep -q .; then
+    die "TCP 端口 ${SOCKS_PORT} 已被占用，请更换 SOCKS_PORT。"
 fi
 
-clear
-echo "###############################################################"
-echo "#          Socks5 全自动一键安装                              #"
-echo "#          用户名: $SOCKS_USER  密码: $SOCKS_PASS              "
-echo "#          起始端口: $BASE_PORT                                "
-echo "###############################################################"
-echo
+log "生成 3proxy 配置"
+mkdir -p /etc/3proxy
+cat > "$CONFIG_FILE" <<EOF
+# 由 install_foreign_proxy.sh 生成
+log
+nserver 1.1.1.1
+nserver 8.8.8.8
+nscache 65536
+timeouts 1 5 30 60 180
+maxconn 256
 
-# ====== 防火墙清理 ======
-iptables -P INPUT ACCEPT
-iptables -P FORWARD ACCEPT
-iptables -P OUTPUT ACCEPT
-iptables -t nat -F
-iptables -t mangle -F
-iptables -F
-iptables -X
-iptables-save >/dev/null 2>&1
+auth strong
+users ${SOCKS_USER}:CL:${SOCKS_PASS}
+allow ${SOCKS_USER}
 
-# ====== 获取本机IP列表 ======
-ips=($(hostname -I))
-echo ">>> 检测到 ${#ips[@]} 个IP地址"
-for ip in "${ips[@]}"; do echo "    - $ip"; done
-echo
+socks -p${SOCKS_PORT}
+EOF
+chmod 0600 "$CONFIG_FILE"
 
-# ====== 下载 sk5 二进制 ======
-echo ">>> 正在下载 sk5 ..."
-wget -q -O /usr/local/bin/sk5 https://ghf.xn--eqrr82bzpe.top/https://github.com/yanpeng997995/prxoy/raw/main/sk5
-chmod +x /usr/local/bin/sk5
-
-# ====== 创建 systemd 服务 ======
-cat <<EOF > /etc/systemd/system/sk5.service
+log "配置 systemd 服务"
+cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=The sk5 Proxy Server
+Description=Foreign SOCKS5 proxy via 3proxy
 After=network-online.target
+Wants=network-online.target
+
 [Service]
-ExecStart=/usr/local/bin/sk5 -c /etc/sk5/serve.toml
-ExecStop=/bin/kill -s QUIT \$MAINPID
+Type=simple
+ExecStart=${BINARY_PATH} ${CONFIG_FILE}
 Restart=always
-RestartSec=15s
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
 [Install]
 WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable sk5 >/dev/null 2>&1
+systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+if ! timeout 20 systemctl restart "$SERVICE_NAME"; then
+    journalctl -u "$SERVICE_NAME" -n 80 --no-pager >&2 || true
+    die "3proxy 启动失败或启动超时。"
+fi
 
-# ====== 生成配置 ======
-mkdir -p /etc/sk5
-: > /etc/sk5/serve.toml
-: > "$CONFIG_FILE"
+sleep 2
+if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    journalctl -u "$SERVICE_NAME" -n 80 --no-pager >&2 || true
+    die "3proxy 服务未正常运行。"
+fi
 
-get_public_ip_for_interface() {
-    local lip="$1"
-    local pip
-    pip=$(curl --interface "$lip" -s --max-time 5 ifconfig.me 2>/dev/null)
-    [[ -z "$pip" || "$pip" == *"error"* ]] && pip=$(curl -s --max-time 5 ifconfig.me)
-    echo "$pip"
-}
+log "测试本机 SOCKS5"
+if ! timeout 15 curl -4 -fsS --connect-timeout 3 --max-time 10 \
+    --socks5-hostname "${SOCKS_USER}:${SOCKS_PASS}@127.0.0.1:${SOCKS_PORT}" \
+    https://api.ipify.org; then
+    journalctl -u "$SERVICE_NAME" -n 80 --no-pager >&2 || true
+    die "本机 SOCKS5 测试失败。"
+fi
 
-for ((i = 0; i < ${#ips[@]}; i++)); do
-    socks_port=$((BASE_PORT + i))
-    local_ip="${ips[i]}"
-
-    echo ">>> 配置代理 $((i+1)): $local_ip:$socks_port"
-    public_ip=$(get_public_ip_for_interface "$local_ip")
-
-    # 写入持久化配置记录
-    echo "$local_ip $socks_port $SOCKS_USER $SOCKS_PASS $public_ip" >> "$CONFIG_FILE"
-
-    # 写入 sk5 TOML 配置
-    cat <<EOF >> /etc/sk5/serve.toml
-
-[[inbounds]]
-listen = "$local_ip"
-port = $socks_port
-protocol = "socks"
-tag = "$((i+1))"
-[inbounds.settings]
-auth = "password"
-udp = true
-ip = "$local_ip"
-[[inbounds.settings.accounts]]
-user = "$SOCKS_USER"
-pass = "$SOCKS_PASS"
-[[routing.rules]]
-type = "field"
-inboundTag = "$((i+1))"
-outboundTag = "$((i+1))"
-
-[[outbounds]]
-sendThrough = "$local_ip"
-protocol = "freedom"
-tag = "$((i+1))"
-EOF
-done
-
-# ====== 启动服务 ======
-echo ">>> 启动 sk5 服务..."
-systemctl restart sk5
-sleep 3
-
-# ====== 连通性测试 ======
-echo
-echo ">>> 测试代理连通性:"
-echo "---------------------------------------"
-while read -r line; do
-    arr=($line)
-    ip=${arr[0]} port=${arr[1]} user=${arr[2]} pass=${arr[3]} expected=${arr[4]}
-    printf "  %-21s ... " "$ip:$port"
-    export_ip=$(curl -s --connect-timeout 5 --max-time 10 \
-        --socks5 "$user:$pass@$ip:$port" ifconfig.me 2>/dev/null)
-    if [[ -n "$export_ip" ]]; then
-        echo "✅ 出口IP: $export_ip"
-    else
-        echo "❌ 连接失败"
-    fi
-done < "$CONFIG_FILE"
-
-# ====== 输出汇总 ======
-echo
-echo "###############################################################"
-echo "#                  ✅ 安装完成                                #"
-echo "###############################################################"
-echo "#  用户名: $SOCKS_USER"
-echo "#  密  码: $SOCKS_PASS"
-echo "#  起始端口: $BASE_PORT"
-echo "#  IP 数量: ${#ips[@]}"
-echo "#  配置文件: $CONFIG_FILE"
-echo "###############################################################"
-echo
-echo "代理列表 (出口IP:端口:账号:密码):"
-awk '{printf "  %s:%s:%s:%s\n", $5, $2, $3, $4}' "$CONFIG_FILE"
-echo
-echo ">>> 脚本执行完毕，无需任何操作。"
+log "国外代理安装完成"
+printf '监听地址: 0.0.0.0\n端口: %s\n用户名: %s\n密码: %s\n服务名: %s\n' \
+    "$SOCKS_PORT" "$SOCKS_USER" "$SOCKS_PASS" "$SERVICE_NAME"
+printf '\n请在云平台安全组中放行 TCP %s。\n' "$SOCKS_PORT"
+printf '如果只让国内中转服务器使用，请仅允许国内服务器的公网 IP。\n'
