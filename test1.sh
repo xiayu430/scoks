@@ -1,155 +1,204 @@
-#!/bin/bash
-# ============================================================
-# Socks5 全自动一键安装脚本 (非交互版)
-# 用户名/密码: q123 / q123
-# 端口: 随机生成
-# ============================================================
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-rm -f "$0"
+# Socks5 非交互安装脚本
+# 注意：出口国家/地区由服务器位置决定；将本脚本运行在海外服务器上才有海外出口。
+# 默认用户名/密码：q123 / q123，建议通过环境变量覆盖。
 
-# ---------- 固定配置 ----------
-SOCKS_USER="q123"
-SOCKS_PASS="q123"
-BASE_PORT=$((RANDOM % 40000 + 10000))   # 随机端口 10000-49999
-CONFIG_FILE="/etc/sk5/sk5_configs.txt"
-# ------------------------------
+SOCKS_USER="${SOCKS_USER:-q123}"
+SOCKS_PASS="${SOCKS_PASS:-q123}"
+BASE_PORT="${BASE_PORT:-$((RANDOM % 40000 + 10000))}"
+BIND_ADDRESS="${BIND_ADDRESS:-0.0.0.0}"
+CONFIG_DIR="/etc/sk5"
+CONFIG_FILE="${CONFIG_DIR}/sk5_configs.txt"
+SERVE_CONFIG="${CONFIG_DIR}/serve.toml"
+SERVICE_FILE="/etc/systemd/system/sk5.service"
+BINARY_PATH="/usr/local/bin/sk5"
+DOWNLOAD_URL="${SK5_DOWNLOAD_URL:-https://raw.githubusercontent.com/yanpeng997995/prxoy/main/sk5}"
+HTTP_TIMEOUT="${HTTP_TIMEOUT:-10}"
 
-# 安装必要工具
-if ! command -v curl &>/dev/null; then
-    yum install -y curl >/dev/null 2>&1 || apt-get install -y curl >/dev/null 2>&1
+log() { printf '\n>>> %s\n' "$*"; }
+die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+cleanup() {
+    local status=$?
+    if (( status != 0 )); then
+        printf '\n[ERROR] 安装失败（退出码 %s）。请检查上方错误信息。\n' "$status" >&2
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+
+[[ "$EUID" -eq 0 ]] || die "请使用 root 用户运行。"
+[[ "$BASE_PORT" =~ ^[0-9]+$ ]] || die "BASE_PORT 必须是数字。"
+(( BASE_PORT >= 1024 && BASE_PORT <= 65000 )) || die "BASE_PORT 必须在 1024-65000 之间。"
+[[ -n "$SOCKS_USER" && -n "$SOCKS_PASS" ]] || die "用户名和密码不能为空。"
+
+# 检查系统与依赖
+if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+else
+    die "无法识别操作系统。"
 fi
 
-clear
-echo "###############################################################"
-echo "#          Socks5 全自动一键安装                              #"
-echo "#          用户名: $SOCKS_USER  密码: $SOCKS_PASS              "
-echo "#          起始端口: $BASE_PORT                                "
-echo "###############################################################"
-echo
+install_packages() {
+    local packages=("$@")
+    case "${ID:-}:${ID_LIKE:-}" in
+        *debian*|*ubuntu*)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y
+            apt-get install -y --no-install-recommends "${packages[@]}"
+            ;;
+        *rhel*|*centos*|*fedora*|*rocky*|*alma*)
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y "${packages[@]}"
+            else
+                yum install -y "${packages[@]}"
+            fi
+            ;;
+        *) die "暂不支持的系统：${ID:-unknown}" ;;
+    esac
+}
 
-# ====== 防火墙清理 ======
-iptables -P INPUT ACCEPT
-iptables -P FORWARD ACCEPT
-iptables -P OUTPUT ACCEPT
-iptables -t nat -F
-iptables -t mangle -F
-iptables -F
-iptables -X
-iptables-save >/dev/null 2>&1
+packages=()
+command -v curl >/dev/null 2>&1 || packages+=(curl)
+command -v wget >/dev/null 2>&1 || packages+=(wget)
+command -v file >/dev/null 2>&1 || packages+=(file)
+command -v systemctl >/dev/null 2>&1 || die "未找到 systemd。"
+if (( ${#packages[@]} > 0 )); then
+    log "安装依赖：${packages[*]}"
+    install_packages "${packages[@]}"
+fi
 
-# ====== 获取本机IP列表 ======
-ips=($(hostname -I))
-echo ">>> 检测到 ${#ips[@]} 个IP地址"
-for ip in "${ips[@]}"; do echo "    - $ip"; done
-echo
+# 检查端口冲突
+mapfile -t ips < <(hostname -I 2>/dev/null | tr ' ' '\n' | awk 'NF' | sort -u)
+(( ${#ips[@]} > 0 )) || die "未检测到本机 IP 地址。"
 
-# ====== 下载 sk5 二进制 ======
-echo ">>> 正在下载 sk5 ..."
-wget -q -O /usr/local/bin/sk5 https://ghf.xn--eqrr82bzpe.top/https://github.com/yanpeng997995/prxoy/raw/main/sk5
-chmod +x /usr/local/bin/sk5
+for ((i=0; i<${#ips[@]}; i++)); do
+    port=$((BASE_PORT + i))
+    (( port <= 65535 )) || die "IP 数量过多，端口超出 65535。"
+    if command -v ss >/dev/null 2>&1 && ss -H -ltn "sport = :${port}" | grep -q .; then
+        die "TCP 端口 ${port} 已被占用，请更换 BASE_PORT。"
+    fi
+done
 
-# ====== 创建 systemd 服务 ======
-cat <<EOF > /etc/systemd/system/sk5.service
+log "下载 sk5 二进制文件"
+tmp_binary="$(mktemp)"
+# shellcheck disable=SC2064
+trap "rm -f '$tmp_binary'" RETURN
+if ! curl -fL --connect-timeout 10 --max-time 180 --retry 2 \
+    -o "$tmp_binary" "$DOWNLOAD_URL"; then
+    die "sk5 下载失败，请检查网络或通过 SK5_DOWNLOAD_URL 指定可用的下载地址。"
+fi
+[[ -s "$tmp_binary" ]] || die "下载的 sk5 文件为空。"
+file "$tmp_binary" | grep -q 'ELF' || die "下载的文件不是有效的 Linux 可执行文件。"
+install -m 0755 "$tmp_binary" "$BINARY_PATH"
+rm -f "$tmp_binary"
+trap - RETURN
+
+log "生成配置"
+mkdir -p "$CONFIG_DIR"
+: > "$SERVE_CONFIG"
+: > "$CONFIG_FILE"
+
+get_public_ip() {
+    local lip="$1"
+    local public_ip=""
+    public_ip="$(curl -4 --interface "$lip" -fsS --connect-timeout 3 --max-time 6 \
+        https://api.ipify.org 2>/dev/null || true)"
+    if [[ -z "$public_ip" ]]; then
+        public_ip="$(curl -4 -fsS --connect-timeout 3 --max-time 6 \
+            https://api.ipify.org 2>/dev/null || true)"
+    fi
+    printf '%s' "$public_ip"
+}
+
+for ip in "${ips[@]}"; do
+    # 回环地址不作为外部代理入口
+    [[ "$ip" == 127.* ]] && continue
+    port=$((BASE_PORT + i))
+    public_ip="$(get_public_ip "$ip")"
+    public_ip="${public_ip:-UNKNOWN}"
+
+    # 持久化记录：本机IP 端口 用户名 密码 公网IP
+    printf '%s %s %s %s %s\n' "$ip" "$port" "$SOCKS_USER" "$SOCKS_PASS" "$public_ip" >> "$CONFIG_FILE"
+
+    cat >> "$SERVE_CONFIG" <<EOF
+
+[[inbounds]]
+listen = "${BIND_ADDRESS}"
+port = ${port}
+protocol = "socks"
+tag = "$((i + 1))"
+[inbounds.settings]
+auth = "password"
+udp = true
+ip = "${ip}"
+[[inbounds.settings.accounts]]
+user = "${SOCKS_USER}"
+pass = "${SOCKS_PASS}"
+[[routing.rules]]
+type = "field"
+inboundTag = "$((i + 1))"
+outboundTag = "$((i + 1))"
+
+[[outbounds]]
+sendThrough = "${ip}"
+protocol = "freedom"
+tag = "$((i + 1))"
+EOF
+    printf '  %s:%s  公网出口: %s\n' "$ip" "$port" "$public_ip"
+done
+
+[[ -s "$CONFIG_FILE" ]] || die "没有生成有效配置，请检查本机网络接口。"
+
+cat > "$SERVICE_FILE" <<'EOF'
 [Unit]
 Description=The sk5 Proxy Server
 After=network-online.target
+Wants=network-online.target
+
 [Service]
 ExecStart=/usr/local/bin/sk5 -c /etc/sk5/serve.toml
-ExecStop=/bin/kill -s QUIT \$MAINPID
+ExecStop=/bin/kill -s QUIT $MAINPID
 Restart=always
 RestartSec=15s
+
 [Install]
 WantedBy=multi-user.target
 EOF
 
+log "启动服务"
 systemctl daemon-reload
 systemctl enable sk5 >/dev/null 2>&1
+if ! systemctl restart sk5; then
+    journalctl -u sk5 -n 50 --no-pager >&2 || true
+    die "sk5 启动失败。"
+fi
 
-# ====== 生成配置 ======
-mkdir -p /etc/sk5
-: > /etc/sk5/serve.toml
-: > "$CONFIG_FILE"
-
-get_public_ip_for_interface() {
-    local lip="$1"
-    local pip
-    pip=$(curl --interface "$lip" -s --max-time 5 ifconfig.me 2>/dev/null)
-    [[ -z "$pip" || "$pip" == *"error"* ]] && pip=$(curl -s --max-time 5 ifconfig.me)
-    echo "$pip"
-}
-
-for ((i = 0; i < ${#ips[@]}; i++)); do
-    socks_port=$((BASE_PORT + i))
-    local_ip="${ips[i]}"
-
-    echo ">>> 配置代理 $((i+1)): $local_ip:$socks_port"
-    public_ip=$(get_public_ip_for_interface "$local_ip")
-
-    # 写入持久化配置记录
-    echo "$local_ip $socks_port $SOCKS_USER $SOCKS_PASS $public_ip" >> "$CONFIG_FILE"
-
-    # 写入 sk5 TOML 配置
-    cat <<EOF >> /etc/sk5/serve.toml
-
-[[inbounds]]
-listen = "$local_ip"
-port = $socks_port
-protocol = "socks"
-tag = "$((i+1))"
-[inbounds.settings]
-auth = "password"
-udp = true
-ip = "$local_ip"
-[[inbounds.settings.accounts]]
-user = "$SOCKS_USER"
-pass = "$SOCKS_PASS"
-[[routing.rules]]
-type = "field"
-inboundTag = "$((i+1))"
-outboundTag = "$((i+1))"
-
-[[outbounds]]
-sendThrough = "$local_ip"
-protocol = "freedom"
-tag = "$((i+1))"
-EOF
-done
-
-# ====== 启动服务 ======
-echo ">>> 启动 sk5 服务..."
-systemctl restart sk5
 sleep 3
+if ! systemctl is-active --quiet sk5; then
+    journalctl -u sk5 -n 50 --no-pager >&2 || true
+    die "sk5 服务未正常运行。"
+fi
 
-# ====== 连通性测试 ======
-echo
-echo ">>> 测试代理连通性:"
-echo "---------------------------------------"
-while read -r line; do
-    arr=($line)
-    ip=${arr[0]} port=${arr[1]} user=${arr[2]} pass=${arr[3]} expected=${arr[4]}
-    printf "  %-21s ... " "$ip:$port"
-    export_ip=$(curl -s --connect-timeout 5 --max-time 10 \
-        --socks5 "$user:$pass@$ip:$port" ifconfig.me 2>/dev/null)
-    if [[ -n "$export_ip" ]]; then
-        echo "✅ 出口IP: $export_ip"
+log "测试代理连通性"
+while read -r local_ip port user pass expected_ip; do
+    printf '  %s:%s ... ' "$local_ip" "$port"
+    if export_ip="$(curl -4 -fsS --connect-timeout 3 --max-time 8 \
+        --socks5-hostname "${user}:${pass}@${local_ip}:${port}" \
+        https://api.ipify.org 2>/dev/null)"; then
+        printf 'OK，出口 IP: %s' "$export_ip"
+        [[ "$export_ip" == "$expected_ip" ]] || printf '（与检测值 %s 不同）' "$expected_ip"
+        printf '\n'
     else
-        echo "❌ 连接失败"
+        printf '失败（服务可能已启动，但连通性检测未通过）\n'
     fi
 done < "$CONFIG_FILE"
 
-# ====== 输出汇总 ======
-echo
-echo "###############################################################"
-echo "#                  ✅ 安装完成                                #"
-echo "###############################################################"
-echo "#  用户名: $SOCKS_USER"
-echo "#  密  码: $SOCKS_PASS"
-echo "#  起始端口: $BASE_PORT"
-echo "#  IP 数量: ${#ips[@]}"
-echo "#  配置文件: $CONFIG_FILE"
-echo "###############################################################"
-echo
-echo "代理列表 (出口IP:端口:账号:密码):"
-awk '{printf "  %s:%s:%s:%s\n", $5, $2, $3, $4}' "$CONFIG_FILE"
-echo
-echo ">>> 脚本执行完毕，无需任何操作。"
+log "安装完成"
+printf '用户名: %s\n密码: %s\n起始端口: %s\n配置记录: %s\n' \
+    "$SOCKS_USER" "$SOCKS_PASS" "$BASE_PORT" "$CONFIG_FILE"
+printf '\n代理列表（本机IP:端口:用户名:密码）：\n'
+awk '{printf "  %s:%s:%s:%s\n", $1, $2, $3, $4}' "$CONFIG_FILE"
+printf '\n提示：出口国家/地区取决于服务器位置，与端口数字无关。\n'
